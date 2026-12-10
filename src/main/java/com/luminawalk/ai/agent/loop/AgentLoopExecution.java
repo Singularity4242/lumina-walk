@@ -21,4 +21,10 @@ public class AgentLoopExecution {
     private String errorMessage;
 
     private List<AgentLoopTrace> traces = new ArrayList<>();
+
+    /** Agent 循环阶段累计消耗的 prompt token（不含最终流式生成） */
+    private int promptTokens;
+
+    /** Agent 循环阶段累计消耗的 completion token（不含最终流式生成） */
+    private int completionTokens;
 }

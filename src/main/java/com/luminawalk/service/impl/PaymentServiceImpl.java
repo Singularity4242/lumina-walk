@@ -6,7 +6,6 @@ import com.luminawalk.dto.UserDTO;
 import com.luminawalk.entity.VoucherOrder;
 import com.luminawalk.service.IPaymentService;
 import com.luminawalk.service.IVoucherOrderService;
-import com.luminawalk.utils.SimpleRedisLock;
 import com.luminawalk.utils.UserHolder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -15,10 +14,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
-import java.util.concurrent.TimeUnit;
 
 
-import static com.luminawalk.utils.RedisConstants.ORDER_PAYMENT_LOCK_PREFIX;
 import static com.luminawalk.utils.RedisConstants.SECKILL_ORDER_PENDING_KEY;
 
 @Slf4j
@@ -32,17 +29,14 @@ public class PaymentServiceImpl implements IPaymentService {
 
     @Override
     public Result createPayment(Long orderId, Integer payType) {
-        VoucherOrder order = voucherOrderService.getById(orderId);
-        if (order == null) {
-            return Result.fail("订单不存在");
+        boolean updated = voucherOrderService.lambdaUpdate()
+                .eq(VoucherOrder::getId, orderId)
+                .eq(VoucherOrder::getStatus, VoucherOrder.STATUS_UNPAID)
+                .set(VoucherOrder::getPayType, payType)
+                .update();
+        if (!updated) {
+            return Result.fail(voucherOrderService.getById(orderId) == null ? "订单不存在" : "订单状态不正确");
         }
-
-        if (!VoucherOrder.STATUS_UNPAID.equals(order.getStatus())) {
-            return Result.fail("订单状态不正确");
-        }
-
-        order.setPayType(payType);
-        voucherOrderService.updateById(order);
 
         log.info("创建支付订单：订单ID={}, 支付方式={}", orderId, payType);
         return Result.ok("支付订单创建成功");
@@ -66,17 +60,20 @@ public class PaymentServiceImpl implements IPaymentService {
     }
 
     private Result handlePaymentCallback(Long orderId) {
-        String lockKey = ORDER_PAYMENT_LOCK_PREFIX + orderId;
-        SimpleRedisLock lock = new SimpleRedisLock(lockKey, stringRedisTemplate);
-
-        boolean isLock = lock.tryLock(0, 5, TimeUnit.SECONDS);
-
-        if (!isLock) {
-            log.warn("获取订单支付锁失败，订单ID={}", orderId);
-            return Result.fail("订单处理中，请稍后重试");
-        }
-
         try {
+            LocalDateTime now = LocalDateTime.now();
+            boolean paid = voucherOrderService.lambdaUpdate()
+                    .eq(VoucherOrder::getId, orderId)
+                    .eq(VoucherOrder::getStatus, VoucherOrder.STATUS_UNPAID)
+                    .set(VoucherOrder::getStatus, VoucherOrder.STATUS_PAID)
+                    .set(VoucherOrder::getPayTime, now)
+                    .set(VoucherOrder::getUpdateTime, now)
+                    .update();
+            if (paid) {
+                log.info("订单支付成功，订单ID={}", orderId);
+                return Result.ok("支付成功");
+            }
+
             VoucherOrder order = voucherOrderService.getById(orderId);
             if (order == null) {
                 return Result.fail("订单不存在！");
@@ -87,23 +84,11 @@ public class PaymentServiceImpl implements IPaymentService {
                 return Result.ok("订单已支付");
             }
 
-            if (!VoucherOrder.STATUS_UNPAID.equals(order.getStatus())) {
-                log.warn("订单状态不正确，无法支付，订单ID={}, 状态={}", orderId, order.getStatus());
-                return Result.fail("订单状态不正确");
-            }
-
-            order.setStatus(VoucherOrder.STATUS_PAID);
-            order.setPayTime(LocalDateTime.now());
-            order.setUpdateTime(LocalDateTime.now());
-            voucherOrderService.updateById(order);
-
-            log.info("订单支付成功，订单ID={}", orderId);
-            return Result.ok("支付成功");
+            log.warn("订单状态不正确，无法支付，订单ID={}, 状态={}", orderId, order.getStatus());
+            return Result.fail("订单状态不正确");
         } catch (Exception e) {
             log.error("支付回调处理异常，订单ID={}", orderId, e);
             return Result.fail("支付回调处理失败");
-        } finally {
-            lock.unlock();
         }
     }
 

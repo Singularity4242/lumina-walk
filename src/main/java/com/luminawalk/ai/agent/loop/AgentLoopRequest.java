@@ -1,5 +1,6 @@
 package com.luminawalk.ai.agent.loop;
 
+import com.luminawalk.ai.agent.intent.IntentPlan;
 import lombok.Data;
 import org.springframework.ai.chat.messages.Message;
 
@@ -18,6 +19,8 @@ public class AgentLoopRequest {
     private Long shopId;
 
     private Integer topK;
+
+    private IntentPlan intentPlan;
 
     private List<Message> historyMessages = new ArrayList<>();
 }

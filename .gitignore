@@ -2,6 +2,7 @@ HELP.md
 AGENSTS.md
 .DS_Store
 target/
+/.env
 !.mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/
 !**/src/test/**/target/
@@ -33,3 +34,12 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# Local load-test credentials
+/loadtest/data/
+/loadtest/__pycache__/
+/loadtest/results/
+# JMeter local install (downloaded tar + extracted dir)
+/loadtest/tools/
+/src/main/resources/static/demo/photography/
+/docs/

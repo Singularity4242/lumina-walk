@@ -3,8 +3,10 @@ package com.luminawalk.ai.agent.loop;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.luminawalk.ai.agent.prompt.AgentLoopPromptProvider;
+import com.luminawalk.ai.agent.intent.IntentType;
 import com.luminawalk.ai.config.AiAgentProperties;
 import com.luminawalk.component.AgentLoopObserver;
+import com.luminawalk.component.AppMetrics;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -42,6 +44,8 @@ public class ManualToolAgentLoopExecutor {
 
     private final ObjectMapper objectMapper;
 
+    private final AppMetrics appMetrics;
+
     public AgentLoopExecution execute(AgentLoopRequest request, List<ToolExecutionLog> toolLogs) {
         return execute(request, toolLogs, AgentLoopObserver.noop());
     }
@@ -51,6 +55,13 @@ public class ManualToolAgentLoopExecutor {
         execution.setMaxSteps(Math.max(aiAgentProperties.getMultiAgent().getMaxSteps(), 1));
 
         boolean simpleRecommendationRequest = isSimpleRecommendationRequest(request);
+        boolean structuredOnly = request.getIntentPlan() != null
+                && request.getIntentPlan().only(IntentType.PLACE_DISCOVERY)
+                && request.getIntentPlan().city() != null
+                && request.getIntentPlan().category() != null
+                && request.getIntentPlan().scene() == null
+                && !request.getIntentPlan().nearMe();
+        boolean structuredToolUsed = false;
         boolean terminateNudgeSent = false;
 
         List<Message> messages = new ArrayList<>();
@@ -67,7 +78,7 @@ public class ManualToolAgentLoopExecutor {
             recordTrace(execution, toolLogs, observer, step, AgentLoopStatus.THINKING, "第 " + step + " 轮开始思考", List.of());
             ChatResponse response;
             try {
-                response = chatModel.call(new Prompt(messages, buildLoopOptions()));
+                response = chatModel.call(new Prompt(messages, buildLoopOptions(request)));
             }
             catch (Exception ex) {
                 log.warn("AgentLoop thinking failed at step={}", step, ex);
@@ -81,7 +92,13 @@ public class ManualToolAgentLoopExecutor {
 
             AssistantMessage assistantMessage = response.getResult().getOutput();
             messages.add(assistantMessage);
+            accumulateTokenUsage(execution, response);
             if (!assistantMessage.hasToolCalls()) {
+                if (structuredOnly && !structuredToolUsed) {
+                    execution.setStatus(AgentLoopStatus.FINISHED);
+                    execution.setFinalAnswer("当前尚未查询到该城市和分类的地点资料，无法给出有依据的推荐。请稍后重试。");
+                    return execution;
+                }
                 String answer = assistantMessage.getText();
                 if (!StringUtils.hasText(answer)) {
                     blankResponseCount++;
@@ -108,6 +125,11 @@ public class ManualToolAgentLoopExecutor {
 
             TerminateDecision terminateDecision = extractTerminateDecision(assistantMessage.getToolCalls());
             if (terminateDecision != null && assistantMessage.getToolCalls().size() == 1) {
+                if (structuredOnly && !structuredToolUsed) {
+                    execution.setStatus(AgentLoopStatus.FINISHED);
+                    execution.setFinalAnswer("当前尚未查询到该城市和分类的地点资料，无法给出有依据的推荐。请稍后重试。");
+                    return execution;
+                }
                 execution.setStatus(AgentLoopStatus.FINISHED);
                 execution.setTerminatedByTool(true);
                 execution.setFinalAnswer(terminateDecision.answer());
@@ -123,12 +145,28 @@ public class ManualToolAgentLoopExecutor {
                     continue;
                 }
                 ToolCallback toolCallback = toolRegistry.getToolCallback(toolCall.name());
+                if (toolCallback != null && !allowedTool(request, toolCall.name())) {
+                    execution.setStatus(AgentLoopStatus.ERROR);
+                    execution.setErrorMessage("意图计划不允许调用工具：" + toolCall.name());
+                    execution.setFinalAnswer("当前无法安全完成这次工具查询，请换一种问法再试。");
+                    return execution;
+                }
                 if (toolCallback == null) {
                     execution.setStatus(AgentLoopStatus.ERROR);
                     execution.setErrorMessage("收到未注册工具调用：" + toolCall.name());
                     execution.setFinalAnswer("抱歉，当前多轮推理请求了未注册工具，任务已中止。");
                     recordTrace(execution, toolLogs, observer, step, AgentLoopStatus.ERROR, execution.getErrorMessage(), List.of(toolCall.name()));
                     return execution;
+                }
+                if ("searchShopsByCityAndCategory".equals(toolCall.name())
+                        && request.getIntentPlan() != null) {
+                    List<String> mismatches = structuredPlanMismatches(toolCall.arguments(), request);
+                    if (!mismatches.isEmpty()) {
+                        execution.setStatus(AgentLoopStatus.ERROR);
+                        execution.setErrorMessage("地点工具参数与已校验的用户条件不一致；字段：" + String.join(",", mismatches));
+                        execution.setFinalAnswer("当前未能按你提供的城市和分类可靠查询地点，请重新说明筛选条件。");
+                        return execution;
+                    }
                 }
                 try {
                     String responseData = toolCallback.call(toolCall.arguments(), new ToolContext(Map.of(
@@ -137,6 +175,8 @@ public class ManualToolAgentLoopExecutor {
                     toolResponses.add(new ToolResponseMessage.ToolResponse(toolCall.id(), toolCall.name(), responseData));
                     ToolExecutionLog toolLog = new ToolExecutionLog(toolCall.name(), truncatePayload(responseData));
                     toolLogs.add(toolLog);
+                    if ("searchShopsByCityAndCategory".equals(toolCall.name())) structuredToolUsed = true;
+                    appMetrics.recordToolCall(toolCall.name());
                     notifyToolExecuted(observer, toolLog);
                 } catch (Exception ex) {
                     log.warn("AgentLoop tool execution failed for tool={}", toolCall.name(), ex);
@@ -165,12 +205,63 @@ public class ManualToolAgentLoopExecutor {
         return execution;
     }
 
-    private ChatOptions buildLoopOptions() {
+    private ChatOptions buildLoopOptions(AgentLoopRequest request) {
         return OpenAiChatOptions.builder()
                 .internalToolExecutionEnabled(false)
                 .parallelToolCalls(false)
-                .toolCallbacks(toolRegistry.getToolCallbacks())
+                .toolCallbacks(toolRegistry.getToolCallbacks().stream()
+                        .filter(callback -> allowedTool(request, callback.getToolDefinition().name())).toList())
                 .build();
+    }
+
+    private boolean allowedTool(AgentLoopRequest request, String name) {
+        if (request.getIntentPlan() == null) return true;
+        if ("terminate".equals(name)) return true;
+        if (request.getIntentPlan().only(IntentType.GENERAL_PHOTOGRAPHY)) return false;
+        if (request.getIntentPlan().only(IntentType.PLACE_DISCOVERY)
+                && request.getIntentPlan().city() != null
+                && request.getIntentPlan().category() != null
+                && request.getIntentPlan().scene() == null
+                && !request.getIntentPlan().nearMe()) {
+            return "searchShopsByCityAndCategory".equals(name);
+        }
+        return true;
+    }
+
+    private List<String> structuredPlanMismatches(String arguments, AgentLoopRequest request) {
+        try {
+            JsonNode args = objectMapper.readTree(arguments);
+            if (args == null || !args.isObject()) return List.of("arguments_json");
+            var plan = request.getIntentPlan();
+            List<String> mismatches = new ArrayList<>();
+            if (plan.city() == null || !plan.city().equals(args.path("city").asText())) mismatches.add("city");
+            if (plan.category() == null || !plan.category().equals(args.path("category").asText())) mismatches.add("category");
+            if (plan.area() == null
+                    ? args.hasNonNull("area") && !args.path("area").asText().isBlank()
+                    : !plan.area().equals(args.path("area").asText())) mismatches.add("area");
+            if (args.path("topN").isMissingNode() || args.path("topN").isNull()
+                    ? plan.topN() != 5 : args.path("topN").asInt(-1) != plan.topN()) mismatches.add("topN");
+            return mismatches;
+        } catch (Exception e) {
+            return List.of("arguments_json");
+        }
+    }
+
+    private void accumulateTokenUsage(AgentLoopExecution execution, ChatResponse response) {
+        try {
+            var usage = response.getMetadata().getUsage();
+            if (usage == null) {
+                return;
+            }
+            if (usage.getPromptTokens() != null) {
+                execution.setPromptTokens(execution.getPromptTokens() + usage.getPromptTokens());
+            }
+            if (usage.getCompletionTokens() != null) {
+                execution.setCompletionTokens(execution.getCompletionTokens() + usage.getCompletionTokens());
+            }
+        } catch (Exception e) {
+            log.warn("统计 Agent token 用量失败，忽略: {}", e.getMessage());
+        }
     }
 
     private boolean isSimpleRecommendationRequest(AgentLoopRequest request) {

@@ -3,6 +3,7 @@ package com.luminawalk.service.impl;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.luminawalk.component.AppMetrics;
 import com.luminawalk.config.RocketMQConstants;
 import com.luminawalk.dto.Result;
 import com.luminawalk.dto.UserDTO;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.apache.rocketmq.client.producer.SendCallback;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -48,6 +50,7 @@ class VoucherOrderMessageTest {
         ReflectionTestUtils.setField(service, "stringRedisTemplate", redis);
         ReflectionTestUtils.setField(service, "rocketMQTemplate", rocketMQ);
         ReflectionTestUtils.setField(service, "objectMapper", objectMapper);
+        ReflectionTestUtils.setField(service, "appMetrics", mock(AppMetrics.class));
         UserDTO user = new UserDTO();
         user.setId(7L);
         UserHolder.saveUser(user);
@@ -62,7 +65,8 @@ class VoucherOrderMessageTest {
     void sendsUnpaidOrderAndSeparateTimeoutMessage() throws Exception {
         assertTrue(service.seckillVoucher(9L).getSuccess());
         ArgumentCaptor<String> json = ArgumentCaptor.forClass(String.class);
-        verify(rocketMQ).syncSend(eq(RocketMQConstants.SECKILL_ORDER_DESTINATION), json.capture());
+        verify(rocketMQ).asyncSend(eq(RocketMQConstants.SECKILL_ORDER_DESTINATION),
+                json.capture(), any(SendCallback.class), eq(3000L));
         VoucherOrder order = objectMapper.readValue(json.getValue(), VoucherOrder.class);
         assertEquals(123L, order.getId());
         assertEquals(7L, order.getUserId());
@@ -83,14 +87,17 @@ class VoucherOrderMessageTest {
     }
 
     @Test
-    void failedOrderSendRollsBackReservationAndDoesNotSendTimeoutMessage() {
-        doThrow(new IllegalStateException("send failed")).when(rocketMQ)
-                .syncSend(eq(RocketMQConstants.SECKILL_ORDER_DESTINATION), anyString());
-        assertFalse(service.seckillVoucher(9L).getSuccess());
+    void failedOrderSendCallbackRollsBackReservationAfterAcceptance() {
+        assertTrue(service.seckillVoucher(9L).getSuccess());
+        ArgumentCaptor<SendCallback> callback = ArgumentCaptor.forClass(SendCallback.class);
+        verify(rocketMQ).asyncSend(eq(RocketMQConstants.SECKILL_ORDER_DESTINATION),
+                anyString(), callback.capture(), eq(3000L));
+
+        callback.getValue().onException(new IllegalStateException("send failed"));
         verify(redis).delete(SECKILL_ORDER_PENDING_KEY + 123L);
         verify(values).increment(SECKILL_STOCK_KEY + 9L);
         verify(sets).remove("seckill:order:9", "7");
-        verify(rocketMQ, never()).syncSendDelayTimeMills(anyString(), anyString(), anyLong());
+        verify(rocketMQ).syncSendDelayTimeMills(RocketMQConstants.ORDER_TIMEOUT_DESTINATION, "123", 900_000L);
     }
 
     @Test

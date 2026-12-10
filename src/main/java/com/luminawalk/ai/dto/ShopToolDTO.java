@@ -11,6 +11,8 @@ public class ShopToolDTO {
 
     private Long typeId;
 
+    private String city;
+
     private String area;
 
     private String address;

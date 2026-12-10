@@ -15,6 +15,8 @@ public class AiAgentProperties {
 
     private Rag rag = new Rag();
 
+    private SemanticCache semanticCache = new SemanticCache();
+
     private Model model = new Model();
 
     private Insight insight = new Insight();
@@ -38,6 +40,14 @@ public class AiAgentProperties {
         private double similarityThreshold = 0.65;
         private double knowledgeSimilarityThreshold = 0.35;
         private Collections collections = new Collections();
+    }
+
+    @Data
+    public static class SemanticCache {
+        /** 是否启用语义缓存 */
+        private boolean enabled = true;
+        /** 命中相似度阈值：低于此值不命中，宁可多算一次也不误命中 */
+        private double similarityThreshold = 0.92;
     }
 
     @Data
@@ -99,6 +109,7 @@ public class AiAgentProperties {
         private String knowledge = "knowledge_vector";
         private String shopProfile = "shop_profile_vector";
         private String blogReview = "blog_review_vector";
+        private String qaCache = "qa_cache";
     }
 
     private static McpServer defaultServer(String toolName) {

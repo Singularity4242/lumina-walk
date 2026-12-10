@@ -2,6 +2,7 @@ package com.luminawalk.service.impl;
 
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.luminawalk.component.AppMetrics;
 import com.luminawalk.dto.Result;
 import com.luminawalk.entity.Shop;
 import com.luminawalk.mapper.ShopMapper;
@@ -45,9 +46,13 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Resource
     private RBloomFilter<Long> shopBloomFilter;
 
+    @Resource
+    private AppMetrics appMetrics;
+
     @Override
     public Result queryById(Long id) {
         if (!shopBloomFilter.contains(id)) {
+            appMetrics.bloomFilterBlock.increment();
             log.info("布隆过滤器拦截，店铺ID {} 不存在", id);
             return Result.fail("店铺不存在");
         }
@@ -137,6 +142,18 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         }
 
         return  Result.ok(shops);
+    }
+
+    @Override
+    public List<Shop> searchByCityAndCategory(String city, Long typeId, String area, int limit) {
+        // 先在数据库中过滤，再限制数量；避免先取前 N 条后在 Java 中筛选而漏掉跨城候选。
+        return lambdaQuery()
+                .eq(Shop::getCity, city)
+                .eq(Shop::getTypeId, typeId)
+                .eq(org.springframework.util.StringUtils.hasText(area), Shop::getArea, area)
+                .orderByAsc(Shop::getId)
+                .last("LIMIT " + Math.max(1, Math.min(limit, 10)))
+                .list();
     }
 
     @Transactional

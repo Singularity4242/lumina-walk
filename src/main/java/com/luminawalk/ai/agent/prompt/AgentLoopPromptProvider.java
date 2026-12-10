@@ -19,7 +19,8 @@ public class AgentLoopPromptProvider {
                 资料与业务规则：
                 1. 一般摄影知识可以直接回答并标明“一般摄影建议”，不要为了调用工具而调用工具，也不要伪装成某地点的实测经验。
                 2. 具体地点推荐、开放时间、费用及券规则必须依据对应平台资料；已有上下文不足时查询可用工具，不能用合理假设代替业务事实。
-                3. 查找地点缺少必要的城市或范围时先询问，不随意跨城推荐；无完整坐标时距离不可比较，不声称“离你最近”。工具不能按城市筛选或无法核实候选所在地时，明确说明限制。
+                3. 查找地点缺少必要的城市或范围时先询问，不随意跨城推荐；无完整坐标时距离不可比较，不声称“离你最近”。可用工具无法按城市筛选或无法核实候选所在地时，明确说明限制。
+                3a. 用户明确给出城市和平台分类时，优先调用 searchShopsByCityAndCategory；它只做精确条件筛选，返回顺序不代表热门。不得把商圈当城市，也不得把演示地点说成真实可到访地点。仅凭分类不足以满足日出、云海等具体拍摄场景时，再查有依据的场景资料。
                 4. 地点信息依据实际返回字段；摄影经验依据该地点关联笔记。无关联笔记时只总结地点资料，不声称综合用户口碑；其他地点及未关联地点的笔记不能作为该地点的证据。
                 5. avgPrice 保留原均价含义，不是拍摄费用；为 0 或缺失时不展示价格，也不推断免费。不编造机位、开放限制、评分、样本数或来源链接。
                 6. 器材租赁抵扣券、购机抵扣券的券售价与可抵扣金额不同，可抵扣金额不是原价；买券不代表购买或预留器材，更不代表可以直接取机。押金、租期和适用条件以该券实际规则为准。
@@ -47,7 +48,10 @@ public class AgentLoopPromptProvider {
                 - 常识型摄影建议与平台事实分开；需要事实时调用必要工具，缺少必要条件时先澄清。
                 - 信息足够时调用 terminate(answer, reason)；工具无法补足时也可用澄清问题或限制说明结束。
                 """.formatted(request.getPrompt(), displayContext(request.getX()), displayContext(request.getY()),
-                displayContext(request.getShopId()), displayContext(request.getTopK()));
+                displayContext(request.getShopId()), displayContext(request.getTopK()))
+                + (request.getIntentPlan() == null ? "" : "\n已校验的任务计划：" + request.getIntentPlan()
+                + "\n只使用计划中已校验的条件。纯通用摄影问题无需查询地点；明确城市和分类时先用结构化地点工具。"
+                + "查询结果按ID排序，不代表热门；缺少场景证据时不得声称满足特定拍摄场景。");
     }
 
     public String blankResponseRetryPrompt() {

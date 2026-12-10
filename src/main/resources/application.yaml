@@ -42,6 +42,15 @@ spring:
   jackson:
     default-property-inclusion: non_null
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: always
+
 mybatis-plus:
   type-aliases-package: com.luminawalk.entity # 别名扫描包
   configuration:
@@ -82,6 +91,9 @@ ai:
       max-vector-hit-chars: ${AI_AGENT_INSIGHT_MAX_VECTOR_HIT_CHARS:180}
     multi-agent:
       max-steps: ${AI_AGENT_MULTI_AGENT_MAX_STEPS:20}
+    semantic-cache:
+      enabled: ${AI_AGENT_SEMANTIC_CACHE_ENABLED:true}
+      similarity-threshold: ${AI_AGENT_SEMANTIC_CACHE_SIMILARITY_THRESHOLD:0.92}
     rag:
       top-k: ${AI_AGENT_RAG_TOP_K:5}
       similarity-threshold: ${AI_AGENT_RAG_SIMILARITY_THRESHOLD:0.65}
@@ -90,6 +102,7 @@ ai:
         knowledge: knowledge_vector
         shop-profile: shop_profile_vector
         blog-review: blog_review_vector
+        qa-cache: qa_cache
     mcp:
       enabled: ${AI_AGENT_MCP_ENABLED:false}
       timeout-millis: ${AI_AGENT_MCP_TIMEOUT_MILLIS:2500}

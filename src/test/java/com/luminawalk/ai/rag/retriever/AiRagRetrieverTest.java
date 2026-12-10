@@ -31,11 +31,11 @@ public class AiRagRetrieverTest {
 
         AiRagRetriever retriever = newRetriever(knowledgeVectorStore);
 
-        List<KnowledgeHitDTO> hits = retriever.searchKnowledge("超级会员有什么福利吗");
+        List<KnowledgeHitDTO> hits = retriever.searchKnowledge("秒杀优惠券超时多久关单");
 
         assertFalse(hits.isEmpty());
-        assertTrue(hits.get(0).getContent().contains("超级会员"));
-        assertTrue(hits.get(0).getContent().contains("4 张 5 元无门槛优惠券"));
+        assertTrue(hits.get(0).getContent().contains("秒杀优惠券"));
+        assertTrue(hits.get(0).getContent().contains("15 分钟"));
         assertFalse(hits.stream().anyMatch(hit -> "tech-1".equals(hit.getSourceId())));
     }
 
@@ -46,28 +46,28 @@ public class AiRagRetrieverTest {
 
         AiRagRetriever retriever = newRetriever(knowledgeVectorStore);
 
-        List<KnowledgeHitDTO> hits = retriever.searchKnowledge("超级会员有什么福利吗");
+        List<KnowledgeHitDTO> hits = retriever.searchKnowledge("秒杀优惠券超时多久关单");
 
         assertFalse(hits.isEmpty());
-        assertTrue(hits.get(0).getContent().contains("积分倍增"));
+        assertTrue(hits.get(0).getContent().contains("超时订单自动关闭并释放库存"));
     }
 
     @Test
     void shouldKeepVectorHitsWhenFallbackHasNoMatch() {
         VectorStore knowledgeVectorStore = mock(VectorStore.class);
         when(knowledgeVectorStore.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(
-                new Document("intro-1", "黑马点评是一个类似于大众点评的消费评价平台。", Map.of(
+                new Document("intro-1", "布隆过滤器用于判断元素是否可能存在。", Map.of(
                         AiMetadataConstants.SOURCE_ID, "intro-1"
                 ))
         ));
 
         AiRagRetriever retriever = newRetriever(knowledgeVectorStore);
 
-        List<KnowledgeHitDTO> hits = retriever.searchKnowledge("这个应用主要做什么");
+        List<KnowledgeHitDTO> hits = retriever.searchKnowledge("布隆过滤器");
 
         assertEquals(1, hits.size());
         assertEquals("intro-1", hits.get(0).getSourceId());
-        assertTrue(hits.get(0).getContent().contains("消费评价平台"));
+        assertTrue(hits.get(0).getContent().contains("元素是否可能存在"));
     }
 
     private AiRagRetriever newRetriever(VectorStore knowledgeVectorStore) {

@@ -2,8 +2,12 @@ package com.luminawalk.ai.agent.loop;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.luminawalk.ai.agent.prompt.AgentLoopPromptProvider;
+import com.luminawalk.ai.agent.intent.IntentPlan;
+import com.luminawalk.ai.agent.intent.IntentType;
 import com.luminawalk.ai.config.AiAgentProperties;
 import com.luminawalk.ai.tool.AgentLoopControlTools;
+import com.luminawalk.component.AppMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -70,7 +74,7 @@ class ManualToolAgentLoopExecutorTest {
         AgentLoopToolRegistry registry = new AgentLoopToolRegistry(Arrays.asList(
                 ToolCallbacks.from(new TestLoopTools(), new AgentLoopControlTools())));
         ManualToolAgentLoopExecutor executor = new ManualToolAgentLoopExecutor(
-                model, registry, provider, new AiAgentProperties(), new ObjectMapper());
+                model, registry, provider, new AiAgentProperties(), new ObjectMapper(), new AppMetrics(new SimpleMeterRegistry()));
         AgentLoopExecution result = executor.execute(request, new ArrayList<>());
         assertEquals(AgentLoopStatus.FINISHED, result.getStatus());
         assertEquals(2, calls.get());
@@ -92,7 +96,7 @@ class ManualToolAgentLoopExecutorTest {
         AgentLoopToolRegistry registry = new AgentLoopToolRegistry(Arrays.asList(
                 ToolCallbacks.from(new AgentLoopControlTools())));
         ManualToolAgentLoopExecutor executor = new ManualToolAgentLoopExecutor(
-                model, registry, provider, new AiAgentProperties(), new ObjectMapper());
+                model, registry, provider, new AiAgentProperties(), new ObjectMapper(), new AppMetrics(new SimpleMeterRegistry()));
         AgentLoopExecution result = executor.execute(request, new ArrayList<>());
         assertEquals(AgentLoopStatus.FINISHED, result.getStatus());
         assertTrue(result.isTerminatedByTool());
@@ -126,8 +130,9 @@ class ManualToolAgentLoopExecutorTest {
                 registry,
                 new AgentLoopPromptProvider(),
                 properties,
-                new ObjectMapper()
-        );
+                new ObjectMapper(),
+                        new AppMetrics(new SimpleMeterRegistry())
+                );
 
         AgentLoopRequest request = new AgentLoopRequest();
         request.setPrompt("帮我处理一个问题");
@@ -169,8 +174,9 @@ class ManualToolAgentLoopExecutorTest {
                 registry,
                 new AgentLoopPromptProvider(),
                 properties,
-                new ObjectMapper()
-        );
+                new ObjectMapper(),
+                        new AppMetrics(new SimpleMeterRegistry())
+                );
 
         AgentLoopRequest request = new AgentLoopRequest();
         request.setPrompt("帮我一步步处理");
@@ -208,8 +214,9 @@ class ManualToolAgentLoopExecutorTest {
                 registry,
                 new AgentLoopPromptProvider(),
                 properties,
-                new ObjectMapper()
-        );
+                new ObjectMapper(),
+                        new AppMetrics(new SimpleMeterRegistry())
+                );
 
         AgentLoopRequest request = new AgentLoopRequest();
         request.setPrompt("一直循环");
@@ -226,6 +233,84 @@ class ManualToolAgentLoopExecutorTest {
         @Tool(description = "回显输入文本")
         public String echo(@ToolParam(description = "输入文本") String text) {
             return "echo:" + text;
+        }
+    }
+
+    @Test
+    void generalAdviceCannotInvokeBusinessToolEvenIfModelRequestsIt() {
+        ChatModel model = prompt -> new ChatResponse(List.of(new Generation(new AssistantMessage("", java.util.Map.of(),
+                List.of(new AssistantMessage.ToolCall("bad", "function", "echo", "{\"text\":\"地点\"}"))))));
+        AgentLoopToolRegistry registry = new AgentLoopToolRegistry(Arrays.asList(
+                ToolCallbacks.from(new TestLoopTools(), new AgentLoopControlTools())));
+        ManualToolAgentLoopExecutor executor = new ManualToolAgentLoopExecutor(model, registry,
+                new AgentLoopPromptProvider(), new AiAgentProperties(), new ObjectMapper(),
+                new AppMetrics(new SimpleMeterRegistry()));
+        AgentLoopRequest request = new AgentLoopRequest();
+        request.setPrompt("光线太暗怎么调整光圈");
+        request.setIntentPlan(new IntentPlan(List.of(IntentType.GENERAL_PHOTOGRAPHY), null, null,
+                null, null, null, false, "DEFAULT", 5, List.of()));
+
+        AgentLoopExecution result = executor.execute(request, new ArrayList<>());
+        assertEquals(AgentLoopStatus.ERROR, result.getStatus());
+        assertTrue(result.getErrorMessage().contains("不允许调用工具"));
+    }
+
+    @Test
+    void structuredSearchRejectsCityChangedByModel() {
+        ChatModel model = prompt -> new ChatResponse(List.of(new Generation(new AssistantMessage("", java.util.Map.of(),
+                List.of(new AssistantMessage.ToolCall("bad", "function", "searchShopsByCityAndCategory",
+                        "{\"city\":\"宁波\",\"category\":\"人像\",\"topN\":5}"))))));
+        AgentLoopToolRegistry registry = new AgentLoopToolRegistry(Arrays.asList(
+                ToolCallbacks.from(new TestSearchTools(), new AgentLoopControlTools())));
+        ManualToolAgentLoopExecutor executor = new ManualToolAgentLoopExecutor(model, registry,
+                new AgentLoopPromptProvider(), new AiAgentProperties(), new ObjectMapper(),
+                new AppMetrics(new SimpleMeterRegistry()));
+        AgentLoopRequest request = new AgentLoopRequest();
+        request.setPrompt("推荐杭州的人像地点");
+        request.setIntentPlan(new IntentPlan(List.of(IntentType.PLACE_DISCOVERY), "杭州", "人像",
+                null, null, null, false, "DEFAULT", 5, List.of()));
+
+        AgentLoopExecution result = executor.execute(request, new ArrayList<>());
+        assertEquals(AgentLoopStatus.ERROR, result.getStatus());
+        assertTrue(result.getErrorMessage().contains("参数与已校验"));
+    }
+
+    @Test
+    void structuredSearchUsesAllowedToolAndThenAnswers() {
+        AtomicInteger calls = new AtomicInteger();
+        ChatModel model = prompt -> {
+            if (calls.incrementAndGet() == 1) {
+                return new ChatResponse(List.of(new Generation(new AssistantMessage("", java.util.Map.of(),
+                        List.of(new AssistantMessage.ToolCall("search", "function", "searchShopsByCityAndCategory",
+                                "{\"city\":\"杭州\",\"category\":\"人像\",\"topN\":5}"))))));
+            }
+            return new ChatResponse(List.of(new Generation(new AssistantMessage("已取得杭州人像地点候选。"))));
+        };
+        AgentLoopToolRegistry registry = new AgentLoopToolRegistry(Arrays.asList(
+                ToolCallbacks.from(new TestSearchTools(), new AgentLoopControlTools())));
+        ManualToolAgentLoopExecutor executor = new ManualToolAgentLoopExecutor(model, registry,
+                new AgentLoopPromptProvider(), new AiAgentProperties(), new ObjectMapper(),
+                new AppMetrics(new SimpleMeterRegistry()));
+        AgentLoopRequest request = new AgentLoopRequest();
+        request.setPrompt("推荐杭州的人像地点");
+        request.setIntentPlan(new IntentPlan(List.of(IntentType.PLACE_DISCOVERY), "杭州", "人像",
+                null, null, null, false, "DEFAULT", 5, List.of()));
+        List<ToolExecutionLog> logs = new ArrayList<>();
+
+        AgentLoopExecution result = executor.execute(request, logs);
+
+        assertEquals(AgentLoopStatus.FINISHED, result.getStatus());
+        assertEquals(2, calls.get());
+        assertTrue(logs.stream().anyMatch(log -> "searchShopsByCityAndCategory".equals(log.getToolName())));
+    }
+
+    static class TestSearchTools {
+        @Tool(description = "结构化地点查询")
+        public String searchShopsByCityAndCategory(
+                @ToolParam(description = "城市") String city,
+                @ToolParam(description = "分类") String category,
+                @ToolParam(description = "返回数量") Integer topN) {
+            return city + category + topN;
         }
     }
 }

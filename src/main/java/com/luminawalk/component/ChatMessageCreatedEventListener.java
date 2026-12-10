@@ -3,15 +3,19 @@ package com.luminawalk.component;
 import com.luminawalk.ai.agent.loop.AgentLoopExecution;
 import com.luminawalk.ai.agent.loop.AgentLoopExecutor;
 import com.luminawalk.ai.agent.loop.AgentLoopRequest;
+import com.luminawalk.ai.agent.intent.IntentPlanner;
+import com.luminawalk.ai.agent.intent.IntentPlan;
 import com.luminawalk.ai.agent.loop.AgentLoopResult;
 import com.luminawalk.ai.agent.loop.AgentLoopStatus;
 import com.luminawalk.ai.agent.loop.AgentLoopTrace;
 import com.luminawalk.ai.agent.loop.ToolExecutionLog;
 import com.luminawalk.ai.agent.prompt.AgentLoopPromptProvider;
+import com.luminawalk.ai.agent.scene.AiAgentScene;
 import com.luminawalk.ai.config.AiAgentProperties;
 import com.luminawalk.ai.dto.MessageDTO;
 import com.luminawalk.ai.entity.AiMessage;
 import com.luminawalk.ai.memory.ConversationMemoryService;
+import com.luminawalk.ai.rag.semantic.SemanticCacheService;
 import com.luminawalk.dto.ChatStreamEvent;
 import com.luminawalk.event.ChatMessageCreatedEvent;
 import com.luminawalk.service.ChatSseService;
@@ -56,6 +60,12 @@ public class ChatMessageCreatedEventListener {
 
     private final ObjectProvider<StreamingChatModel> streamingChatModelProvider;
 
+    private final SemanticCacheService semanticCacheService;
+
+    private final IntentPlanner intentPlanner;
+
+    private final AppMetrics appMetrics;
+
     @Async("aiAgentTaskExecutor")
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void handleChatMessageCreated(ChatMessageCreatedEvent event) {
@@ -77,15 +87,44 @@ public class ChatMessageCreatedEventListener {
             loopRequest.setY(event.getY());
             loopRequest.setHistoryMessages(historyMessages);
 
-            AgentLoopResult loopResult = agentLoopExecutor.execute(loopRequest, new StreamingLoopObserver(event));
-            String assistantReply = buildAssistantReply(loopResult.getAgentLoopExecution());
-            sendStatus(event, "answering", "工具执行完成，正在流式生成最终回答");
-            String finalReply = streamFinalAnswer(event, loopRequest, loopResult, assistantReply);
+            IntentPlan intentPlan = intentPlanner.plan(loopRequest);
+            loopRequest.setIntentPlan(intentPlan);
+
+            // 语义缓存：只对"无位置依赖 + 无上下文依赖"的通用问题生效。
+            // 命中则直接返回历史答案，跳过整个 Agent 循环 + 流式生成，节省 token 与延迟。
+            boolean cacheable = semanticCacheService.isCacheable(
+                    event.getContent(), event.getX(), event.getY(), !historyMessages.isEmpty(), intentPlan);
+            String cachedAnswer = cacheable ? semanticCacheService.findCachedAnswer(event.getContent()) : null;
+
+            String finalReply;
+            AgentLoopExecution execution;
+            String scene;
+            if (cachedAnswer != null) {
+                appMetrics.recordSemanticCacheHit();
+                sendStatus(event, "cache_hit", "命中语义缓存，直接返回历史回答");
+                finalReply = cachedAnswer;
+                execution = null;
+                scene = AiAgentScene.MULTI_AGENT.name();
+            } else {
+                if (cacheable) {
+                    appMetrics.recordSemanticCacheMiss();
+                }
+                AgentLoopResult loopResult = agentLoopExecutor.execute(loopRequest, new StreamingLoopObserver(event));
+                execution = loopResult.getAgentLoopExecution();
+                scene = loopResult.getScene();
+                String assistantReply = buildAssistantReply(execution);
+                sendStatus(event, "answering", "工具执行完成，正在流式生成最终回答");
+                finalReply = streamFinalAnswer(event, loopRequest, loopResult, assistantReply);
+                if (cacheable && StringUtils.hasText(finalReply)) {
+                    semanticCacheService.cacheAnswer(event.getContent(), finalReply);
+                }
+            }
+
             AiMessage assistantMessage = conversationMemoryService.appendAssistantMessage(event.getConversationId(), finalReply);
-            conversationMemoryService.updateConversation(event.getConversationId(), loopResult.getScene(), event.getContent());
+            conversationMemoryService.updateConversation(event.getConversationId(), scene, event.getContent());
             sendMessage(event, MessageDTO.from(assistantMessage));
-            sendAnswerDone(event, assistantMessage, loopResult.getAgentLoopExecution(), finalReply);
-            sendDone(event, loopResult.getAgentLoopExecution());
+            sendAnswerDone(event, assistantMessage, execution, finalReply);
+            sendDone(event, execution);
         }
         catch (Exception ex) {
             log.error("Async chat execution failed, conversationId={}", event.getConversationId(), ex);

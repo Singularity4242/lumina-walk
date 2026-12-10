@@ -5,6 +5,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
+import com.luminawalk.component.AppMetrics;
 import com.luminawalk.service.impl.ShopServiceImpl;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -26,11 +27,14 @@ import static com.luminawalk.utils.RedisConstants.LOCK_SHOP_KEY;
 public class CacheClient {
     private final StringRedisTemplate stringRedisTemplate;
 
+    private final AppMetrics appMetrics;
+
     private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
 
 
-    public CacheClient(StringRedisTemplate stringRedisTemplate) {
+    public CacheClient(StringRedisTemplate stringRedisTemplate, AppMetrics appMetrics) {
         this.stringRedisTemplate = stringRedisTemplate;
+        this.appMetrics = appMetrics;
     }
 
     public void set(String key, Object value, Long time, TimeUnit timeUnit) {
@@ -56,14 +60,18 @@ public class CacheClient {
         // 2.判断是否存在
         if(StrUtil.isNotBlank(json)) {
             // 3.存在，返回
+            appMetrics.recordCacheHit();
             return JSONUtil.toBean(json, type);
         }
         // 判断命中的是否空值
         if(json != null) {
+            // 命中空值缓存，同样算命中（避免无效 ID 重复回源）
+            appMetrics.recordCacheHit();
             return null;
         }
 
         // 4.不存在，根据id查数据库
+        appMetrics.recordCacheMiss();
         R r = dbFallback.apply(id);
         // 5. 不存在，返回错误
         if( r == null ) {

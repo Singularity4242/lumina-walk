@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.luminawalk.config.RocketMQConstants;
+import com.luminawalk.component.AppMetrics;
 import com.luminawalk.dto.Result;
 import com.luminawalk.entity.SeckillVoucher;
 import com.luminawalk.entity.Voucher;
@@ -15,6 +16,8 @@ import com.luminawalk.service.IVoucherService;
 import com.luminawalk.utils.RedisIdWorker;
 import com.luminawalk.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.client.producer.SendCallback;
+import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -23,6 +26,8 @@ import org.springframework.stereotype.Service;
 
 import jakarta.annotation.Resource;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.Collections;
 import java.time.LocalDateTime;
@@ -53,6 +58,9 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private IVoucherService voucherService;
     @Resource
     private ObjectMapper objectMapper;
+
+    @Resource
+    private AppMetrics appMetrics;
 
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
 
@@ -93,6 +101,15 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @Override
     public Result seckillVoucher(Long voucherId) {
+        long startNanos = System.nanoTime();
+        try {
+            return doSeckillVoucher(voucherId);
+        } finally {
+            appMetrics.recordSeckillLatency(System.nanoTime() - startNanos);
+        }
+    }
+
+    private Result doSeckillVoucher(Long voucherId) {
         Long userId = UserHolder.getUser().getId();
         long orderId = redisIdWorker.nextId("order");
 
@@ -142,19 +159,34 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
 
         markOrderPending(orderId, userId);
+        String orderJson;
         try {
-            rocketMQTemplate.syncSend(RocketMQConstants.SECKILL_ORDER_DESTINATION, objectMapper.writeValueAsString(order));
+            orderJson = objectMapper.writeValueAsString(order);
         } catch (JsonProcessingException e) {
             clearOrderPending(orderId);
             rollbackSeckillReservation(voucherId, userId);
             log.error("秒杀订单序列化失败，订单ID={}", orderId, e);
             return Result.fail("订单创建失败，请稍后重试");
-        } catch (Exception e) {
-            clearOrderPending(orderId);
-            rollbackSeckillReservation(voucherId, userId);
-            log.error("RocketMQ 秒杀订单消息发送失败，订单ID: {}", orderId, e);
-            return Result.fail("系统繁忙，请稍后重试");
         }
+        // 异步发送订单消息：不阻塞等待 broker ack，失败在回调中回滚预占
+        rocketMQTemplate.asyncSend(
+                RocketMQConstants.SECKILL_ORDER_DESTINATION,
+                orderJson,
+                new SendCallback() {
+                    @Override
+                    public void onSuccess(SendResult sendResult) {
+                        log.info("秒杀订单消息异步发送成功，订单ID={}, msgId={}", orderId, sendResult.getMsgId());
+                    }
+
+                    @Override
+                    public void onException(Throwable e) {
+                        clearOrderPending(orderId);
+                        rollbackSeckillReservation(voucherId, userId);
+                        log.error("RocketMQ 秒杀订单消息异步发送失败，订单ID: {}", orderId, e);
+                    }
+                },
+                3000L
+        );
 
         // 5. 发送超时检查消息；延迟队列中的消息 15 分钟后进入超时队列。
         // 当前上游提交尚未提供超时队列消费者，发送消息本身不会关闭订单。
@@ -216,10 +248,14 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return;
         }
 
-        order.setStatus(VoucherOrder.STATUS_CANCELLED);
-        order.setUpdateTime(LocalDateTime.now());
-        if (!updateById(order)) {
-            throw new IllegalStateException("关闭超时订单失败，订单ID=" + orderId);
+        boolean closed = lambdaUpdate()
+                .eq(VoucherOrder::getId, orderId)
+                .eq(VoucherOrder::getStatus, VoucherOrder.STATUS_UNPAID)
+                .set(VoucherOrder::getStatus, VoucherOrder.STATUS_CANCELLED)
+                .set(VoucherOrder::getUpdateTime, LocalDateTime.now())
+                .update();
+        if (!closed) {
+            return;
         }
 
         boolean stockUpdated = seckillVoucherService.update()
@@ -230,9 +266,14 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             throw new IllegalStateException("回滚秒杀库存失败，订单ID=" + orderId);
         }
 
-        rollbackSeckillReservation(order.getVoucherId(), order.getUserId());
-        clearOrderPending(orderId);
-        log.info("订单超时已关闭，订单ID={}", orderId);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                rollbackSeckillReservation(order.getVoucherId(), order.getUserId());
+                clearOrderPending(orderId);
+                log.info("订单超时已关闭，订单ID={}", orderId);
+            }
+        });
     }
 
     private Long executeSeckillScript(Long voucherId, Long userId) {

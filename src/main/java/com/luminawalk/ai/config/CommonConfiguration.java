@@ -102,6 +102,14 @@ public class CommonConfiguration {
         return buildVectorStore(milvusServiceClient, embeddingModel, properties, aiAgentProperties.getRag().getCollections().getBlogReview());
     }
 
+    @Bean("qaCacheVectorStore")
+    public VectorStore qaCacheVectorStore(MilvusServiceClient milvusServiceClient,
+                                          EmbeddingModel embeddingModel,
+                                          MilvusVectorStoreProperties properties,
+                                          AiAgentProperties aiAgentProperties) {
+        return buildVectorStore(milvusServiceClient, embeddingModel, properties, aiAgentProperties.getRag().getCollections().getQaCache());
+    }
+
     private VectorStore buildVectorStore(MilvusServiceClient milvusServiceClient,
                                          EmbeddingModel embeddingModel,
                                          MilvusVectorStoreProperties properties,
